@@ -2,12 +2,21 @@
 #define SIGLUS_H
 
 #include <stdint.h>
+#include <stddef.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if defined(__APPLE__) || defined(__ANDROID__)
+// Process-lifetime callback. Both UTF-16 slices are borrowed for the call.
+typedef void (*siglus_achievement_callback_t)(
+    const uint16_t *title, size_t title_length,
+    const uint16_t *body, size_t body_length);
+void siglus_set_achievement_callback(siglus_achievement_callback_t callback);
 #endif
 
 typedef void (*siglus_native_messagebox_callback_t)(
@@ -79,6 +88,7 @@ void siglus_android_key_event(void *handle, int32_t key_code, const char *text_u
 /* 1 when a soft keyboard is wanted; fills out_xywh (4 x int32) with the caret rect in surface px. */
 int32_t siglus_android_ime_area(void *handle, int32_t *out_xywh);
 int32_t siglus_android_editbox_accepts_direct_text(void *handle);
+void siglus_android_save_before_exit(void *handle);
 void siglus_android_destroy(void *handle);
 #endif
 

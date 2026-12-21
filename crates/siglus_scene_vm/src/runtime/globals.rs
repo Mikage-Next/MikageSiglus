@@ -467,6 +467,7 @@ pub enum SyscomFallbackDialogKind {
     ConfigAuto,
     ConfigFont,
     ConfigOther,
+    ConfigJoypad,
     Notice,
 }
 
@@ -556,6 +557,23 @@ pub struct OriginalConfigRuntimeState {
     // config.sav v1.4 additions from SiglusEngine 1.1.141.x.
     pub joypad_swap_ab: bool,
     pub joypad_swap_xy: bool,
+}
+
+impl OriginalConfigRuntimeState {
+    // Each swap is its own inverse, so the same mapping applies in both
+    // directions (physical button to action and script index to raw button).
+    pub(crate) fn joypad_index(&self, raw: usize) -> usize {
+        match raw {
+            0 | 1 if self.joypad_swap_ab => raw ^ 1,
+            2 | 3 if self.joypad_swap_xy => raw ^ 1,
+            _ => raw,
+        }
+    }
+
+    pub(crate) fn copy_joypad_from(&mut self, source: &Self) {
+        self.joypad_swap_ab = source.joypad_swap_ab;
+        self.joypad_swap_xy = source.joypad_swap_xy;
+    }
 }
 
 impl Default for OriginalConfigRuntimeState {
@@ -2821,6 +2839,38 @@ pub struct WorldState {
 }
 
 impl WorldState {
+    pub(crate) fn camera_event_mut(
+        &mut self,
+        ids: &super::constants::RuntimeConstants,
+        op: i32,
+    ) -> Option<&mut IntEvent> {
+        match op {
+            id if id == ids.world_camera_eye_x_eve => Some(&mut self.camera_eye_x),
+            id if id == ids.world_camera_eye_y_eve => Some(&mut self.camera_eye_y),
+            id if id == ids.world_camera_eye_z_eve => Some(&mut self.camera_eye_z),
+            id if id == ids.world_camera_pint_x_eve => Some(&mut self.camera_pint_x),
+            id if id == ids.world_camera_pint_y_eve => Some(&mut self.camera_pint_y),
+            id if id == ids.world_camera_pint_z_eve => Some(&mut self.camera_pint_z),
+            id if id == ids.world_camera_up_x_eve => Some(&mut self.camera_up_x),
+            id if id == ids.world_camera_up_y_eve => Some(&mut self.camera_up_y),
+            id if id == ids.world_camera_up_z_eve => Some(&mut self.camera_up_z),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn camera_needs_tick(&self) -> bool {
+        self.camera_eye_xz_eve.is_active()
+            || self.camera_eye_x.check_event()
+            || self.camera_eye_y.check_event()
+            || self.camera_eye_z.check_event()
+            || self.camera_pint_x.check_event()
+            || self.camera_pint_y.check_event()
+            || self.camera_pint_z.check_event()
+            || self.camera_up_x.check_event()
+            || self.camera_up_y.check_event()
+            || self.camera_up_z.check_event()
+    }
+
     pub fn new(world_no: i32) -> Self {
         let mut out = Self {
             world_no,
@@ -3545,6 +3595,8 @@ pub struct ObjectButtonState {
     pub cut_no: i64,
     /// Optional override derived from SET_BUTTON_GROUP(element).
     pub group_idx_override: Option<usize>,
+    /// The original group reference, including its relative or absolute path.
+    pub group_element: Vec<i32>,
     pub action_no: i64,
     pub se_no: i64,
     pub sys_type: i64,
@@ -3575,6 +3627,7 @@ impl Default for ObjectButtonState {
             group_no: -1,
             cut_no: 0,
             group_idx_override: None,
+            group_element: Vec::new(),
             action_no: -1,
             se_no: -1,
             sys_type: 0,
@@ -3597,6 +3650,26 @@ impl Default for ObjectButtonState {
 impl ObjectButtonState {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn set_group_no(&mut self, group_no: i64) {
+        self.group_no = group_no;
+        self.group_idx_override = None;
+        self.group_element.clear();
+    }
+
+    pub fn set_group_element(&mut self, element: Vec<i32>) {
+        use crate::runtime::forms::codes::{ELM_ARRAY, STAGE_ELM_OBJBTNGROUP};
+
+        let group_no = match element.as_slice() {
+            [.., group, ELM_ARRAY, index] if group & 0xffff == STAGE_ELM_OBJBTNGROUP => {
+                i64::from(*index)
+            }
+            _ => -1,
+        };
+        self.group_no = group_no;
+        self.group_idx_override = None;
+        self.group_element = element;
     }
 
     pub fn group_idx(&self) -> Option<usize> {
@@ -6557,20 +6630,29 @@ impl ScreenEffectState {
     }
 
     pub fn tick(&mut self, delta: i32) {
-        self.x.tick(delta);
-        self.y.tick(delta);
-        self.z.tick(delta);
-        self.mono.tick(delta);
-        self.reverse.tick(delta);
-        self.bright.tick(delta);
-        self.dark.tick(delta);
-        self.color_r.tick(delta);
-        self.color_g.tick(delta);
-        self.color_b.tick(delta);
-        self.color_rate.tick(delta);
-        self.color_add_r.tick(delta);
-        self.color_add_g.tick(delta);
-        self.color_add_b.tick(delta);
+        self.tick_with_times(delta, delta);
+    }
+
+    fn tick_with_times(&mut self, game: i32, real: i32) {
+        for event in [
+            &mut self.x,
+            &mut self.y,
+            &mut self.z,
+            &mut self.mono,
+            &mut self.reverse,
+            &mut self.bright,
+            &mut self.dark,
+            &mut self.color_r,
+            &mut self.color_g,
+            &mut self.color_b,
+            &mut self.color_rate,
+            &mut self.color_add_r,
+            &mut self.color_add_g,
+            &mut self.color_add_b,
+        ] {
+            event.update_time(game, real);
+            event.frame();
+        }
     }
 }
 
@@ -6985,8 +7067,6 @@ impl ScreenFormState {
         if self.effect_list.len() < n {
             self.effect_list
                 .extend((0..(n - self.effect_list.len())).map(|_| ScreenEffectState::default()));
-        } else if self.effect_list.len() > n {
-            self.effect_list.truncate(n);
         }
     }
 
@@ -6994,19 +7074,26 @@ impl ScreenFormState {
         if self.quake_list.len() < n {
             self.quake_list
                 .extend((0..(n - self.quake_list.len())).map(|_| ScreenQuakeState::default()));
-        } else if self.quake_list.len() > n {
-            self.quake_list.truncate(n);
         }
     }
 
     pub fn tick(&mut self, delta: i32, shake_templates: &[Vec<crate::runtime::tables::ShakeStep>]) {
+        self.tick_with_times(delta, delta, shake_templates);
+    }
+
+    fn tick_with_times(
+        &mut self,
+        game: i32,
+        real: i32,
+        shake_templates: &[Vec<crate::runtime::tables::ShakeStep>],
+    ) {
         for effect in &mut self.effect_list {
-            effect.tick(delta);
+            effect.tick_with_times(game, real);
         }
         for quake in &mut self.quake_list {
-            quake.tick(delta);
+            quake.tick(game);
         }
-        self.shake.tick(delta, shake_templates);
+        self.shake.tick(game, shake_templates);
     }
 }
 
@@ -7330,6 +7417,7 @@ impl StageFormState {
             for (idx, m) in list.iter_mut().enumerate() {
                 let old_open = m.open;
                 m.open = false;
+                m.window_appear = false;
                 if env_is_set!("SG_DEBUG") {
                     eprintln!(
                         "[SG_DEBUG][MWND_STATE_TRACE] scene=<runtime> scene_no=- line=- reason=STAGE_CLOSE_ALL_MWND stage={} mwnd={} old_open={} new_open={} buttons={} faces={} objects={} waku={} filter={} pos={:?} size={:?} open_anim=({}, {}) close_anim=({}, {}) selection={} msg_len={} name_len={}",
@@ -7431,17 +7519,21 @@ impl MaskListState {
             while self.masks.len() < mask_cnt {
                 self.masks.push(MaskState::new());
             }
-        } else if self.masks.len() > mask_cnt {
-            self.masks.truncate(mask_cnt);
         }
     }
 
     pub fn tick_frame(&mut self, delta: i32) {
+        self.tick_with_times(delta, delta);
+    }
+
+    fn tick_with_times(&mut self, game: i32, real: i32) {
         for m in &mut self.masks {
-            m.x_event.tick(delta);
-            m.y_event.tick(delta);
-            for ev in m.script_events.values_mut() {
-                ev.tick(delta);
+            for event in [&mut m.x_event, &mut m.y_event]
+                .into_iter()
+                .chain(m.script_events.values_mut())
+            {
+                event.update_time(game, real);
+                event.frame();
             }
         }
     }
@@ -7598,7 +7690,7 @@ impl GlobalState {
                 let Some(ml) = self.mask_lists.get_mut(&mask_list_id) else {
                     continue;
                 };
-                ml.tick_frame(past_game_time.max(0));
+                ml.tick_with_times(past_game_time.max(0), past_real_time.max(0));
             }
 
             let mut screen_form_ids: Vec<u32> = self.screen_forms.keys().copied().collect();
@@ -7607,7 +7699,11 @@ impl GlobalState {
                 let Some(sc) = self.screen_forms.get_mut(&screen_form_id) else {
                     continue;
                 };
-                sc.tick(past_game_time.max(0), shake_templates);
+                sc.tick_with_times(
+                    past_game_time.max(0),
+                    past_real_time.max(0),
+                    shake_templates,
+                );
             }
 
             let mut int_event_root_ids: Vec<u32> = self.int_event_roots.keys().copied().collect();
@@ -7754,7 +7850,7 @@ impl GlobalState {
                 continue;
             };
             for effect in effects {
-                effect.tick(past_game_time.max(0));
+                effect.tick_with_times(past_game_time.max(0), past_real_time.max(0));
             }
         }
 
