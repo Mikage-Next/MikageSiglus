@@ -4503,7 +4503,7 @@ fn bind_emote_backend_with_layers(
         .and_then(|layer| layer.sprite_mut(sprite_id))
     {
         sprite.image_id = None;
-        sprite.emote_render = obj.emote.runtime.as_ref().map(|runtime| {
+        sprite.emote_render = obj.emote.runtime.as_mut().and_then(|runtime| {
             runtime.packet(
                 obj.emote.width,
                 obj.emote.height,
@@ -4550,7 +4550,7 @@ fn refresh_emote_sprite(ctx: &mut CommandContext, obj: &mut ObjectState) {
             .layer_mut(layer_id)
             .and_then(|layer| layer.sprite_mut(sprite_id))
     {
-        sprite.emote_render = obj.emote.runtime.as_ref().map(|runtime| {
+        sprite.emote_render = obj.emote.runtime.as_mut().and_then(|runtime| {
             runtime.packet(
                 obj.emote.width,
                 obj.emote.height,

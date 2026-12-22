@@ -55,7 +55,7 @@ fn report_switch_error(context: &str, err: &anyhow::Error) {
     }
 }
 
-/// Entropy hook required by rand 0.9/eluna on Horizon. It is defined once in
+/// Entropy hook required by rand 0.9 on Horizon. It is defined once in
 /// this application root and delegates to libnx's kernel-seeded random source.
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(

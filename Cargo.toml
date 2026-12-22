@@ -3,7 +3,6 @@ resolver = "3"
 members = [
   "crates/*",
 ]
-exclude = ["vendor/eluna_rs"]
 
 [workspace.package]
 edition = "2024"
@@ -33,6 +32,8 @@ misrefactored_assign_op = "allow"
 anyhow = { version = "1", default-features = false }
 clap = { version = "4", features = ["derive"] }
 bytemuck = { version = "1", features = ["derive"] }
+mikage-motion = { git = "https://github.com/Mikage-Next/MikageMotion", rev = "84b451a26f28ee4613959ef30aa0f352296dcc5d" }
+mikage-motion-wgpu = { git = "https://github.com/Mikage-Next/MikageMotion", rev = "84b451a26f28ee4613959ef30aa0f352296dcc5d", default-features = false, features = ["wgpu-30"] }
 wgpu = { version = "=30.0.1", features = ["wgsl"] }
 winit = "=0.31.0-beta.3"
 pollster = "0.3"

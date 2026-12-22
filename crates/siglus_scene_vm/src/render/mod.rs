@@ -970,7 +970,7 @@ impl Renderer {
         );
 
         let surface_viewport = SurfaceViewport::full(config.width, config.height);
-        let emote_compositor = emote::EmoteCompositor::new(&device);
+        let emote_compositor = emote::EmoteCompositor::new();
         Ok(Self {
             instance,
             adapter,

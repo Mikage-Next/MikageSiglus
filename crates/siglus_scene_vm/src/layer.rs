@@ -113,7 +113,7 @@ impl SpriteBlend {
 #[derive(Debug, Clone)]
 pub struct Sprite {
     pub image_id: Option<ImageHandle>,
-    /// Dynamic texture produced by the Eluna Emote compositor.
+    /// Dynamic texture produced by the Emote compositor.
     /// The outer Siglus object still uses the normal sprite pipeline.
     pub emote_render: Option<std::sync::Arc<crate::emote::EmoteRenderPacket>>,
     pub mask_image_id: Option<ImageHandle>,

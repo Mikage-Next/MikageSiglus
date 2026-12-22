@@ -56,19 +56,17 @@ fn main() -> Result<()> {
         })?;
         mouth += start.elapsed();
         let start = Instant::now();
-        let render = runtime.packet(2048, 2048, 0, 0, false);
+        let render = runtime
+            .packet(2048, 2048, 0, 0, false)
+            .context("no draw list")?;
         packet += start.elapsed();
         frame_times.push(frame_start.elapsed().as_secs_f64() * 1000.0);
         if frame + 1 == frames {
-            println!(
-                "sprites: {}, layers: {}",
-                render.scene.sprites.len(),
-                render.scene.layer_states.len()
-            );
+            println!("meshes: {}", render.plan.colored().count());
         }
         if trace {
             let mut hash = std::collections::hash_map::DefaultHasher::new();
-            format!("{:?}", render.scene).hash(&mut hash);
+            format!("{:?}{:?}", render.plan.meshes, render.plan.deformers).hash(&mut hash);
             println!("frame {frame}: {:016x}", hash.finish());
         }
         std::hint::black_box(render);

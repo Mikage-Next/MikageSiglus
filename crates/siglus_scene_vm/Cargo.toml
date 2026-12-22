@@ -33,7 +33,7 @@ unicode-segmentation = "1.13.3"
 unicode-normalization = "0.1"
 ttf-parser = "0.25.1"
 encoding_rs = "0.8"
-eluna = { package = "eluna_rs", version = "0.1.1", path = "../../vendor/eluna_rs" }
+mikage-motion.workspace = true
 siglus_omv_decoder = { version = "0.1.0", path = "../siglus_omv_decoder" }
 na_mpeg2_decoder = { version = "0.1.0", path = "../na_mpeg2_decoder" }
 wmv_decoder = { version = "0.2.0", package = "wmv-decoder", path = "../na_wmv_player" }
@@ -61,6 +61,7 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(not(any(target_os = "horizon", target_os = "vita")))'.dependencies]
 kira.workspace = true
+mikage-motion-wgpu.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true

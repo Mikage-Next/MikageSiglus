@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::assets::RgbaImage;
-use crate::emote::EmoteRenderPacket;
+use crate::emote::{EmoteRenderPacket, atlases};
 use crate::image_manager::{ImageHandle, ImageKey, ImageManager};
 use crate::layer::{RenderFrame, RenderSprite, SpriteBlend, WipeRenderPlan};
 use crate::render_plan::emote::{EmoteTexture, EmoteVertex, plan_emote_draws};
@@ -134,8 +134,6 @@ struct Geom {
 
 struct EmoteTarget {
     output: Texture,
-    feedback: Texture,
-    feedback_valid: bool,
     resources: HashMap<u32, Texture>,
     version: u64,
     hit_version: Option<u64>,
@@ -809,19 +807,18 @@ impl Renderer {
             .get(&packet.render_id)
             .is_none_or(|t| t.output.width != width || t.output.height != height);
         if recreate {
-            let (Some(output), Some(feedback)) = (Texture::target(width, height), Texture::target(width, height)) else {
+            let Some(output) = Texture::target(width, height) else {
                 return;
             };
-            let resources = packet
-                .textures
-                .iter()
-                .filter_map(|(&index, source)| {
+            let resources = (0..)
+                .zip(atlases(&packet.plan.model))
+                .filter_map(|(index, source)| {
                     let image = RgbaImage {
                         width: source.width,
                         height: source.height,
                         center_x: 0,
                         center_y: 0,
-                        rgba: source.rgba.as_ref().clone(),
+                        rgba: source.rgba.clone(),
                     };
                     Texture::from_image(&image, (0, 0)).map(|t| (index, t))
                 })
@@ -830,8 +827,6 @@ impl Renderer {
                 packet.render_id,
                 EmoteTarget {
                     output,
-                    feedback,
-                    feedback_valid: false,
                     resources,
                     version: u64::MAX,
                     hit_version: None,
@@ -842,10 +837,6 @@ impl Renderer {
             return;
         };
         if target.version != packet.version {
-            // The previous composition becomes the feedback texture (the
-            // desktop copies it there).
-            std::mem::swap(&mut target.output, &mut target.feedback);
-            target.feedback_valid = target.version != u64::MAX;
             target.version = packet.version;
             self.draw_emote(packet);
         }
@@ -866,12 +857,7 @@ impl Renderer {
         };
         let viewport = [0.0, 0.0, target.output.width as f32, target.output.height as f32];
         let scissor = [0, 0, target.output.width as i32, target.output.height as i32];
-        let resolve = |texture: EmoteTexture| -> Option<i32> {
-            match texture {
-                EmoteTexture::Resource(index) => target.resources.get(&index).map(|t| t.id),
-                EmoteTexture::Feedback => target.feedback_valid.then_some(target.feedback.id),
-            }
-        };
+        let resolve = |EmoteTexture(index): EmoteTexture| target.resources.get(&index).map(|t| t.id);
         let emote_draw = |vertices: &[EmoteVertex], texture: i32, blend: BlendState| {
             let mut draw = GpuDraw::new(self.programs.emote_v, self.programs.emote_f);
             draw.layout(size_of::<EmoteVertex>() as u32, EMOTE_ATTRIBUTES);
@@ -885,7 +871,7 @@ impl Renderer {
             draw
         };
         gpu::begin_pass(Some(&target.output), Some([0.0; 4]), true);
-        for item in plan_emote_draws(packet) {
+        for item in plan_emote_draws(&packet.plan) {
             let Some(texture) = resolve(item.texture) else {
                 continue;
             };

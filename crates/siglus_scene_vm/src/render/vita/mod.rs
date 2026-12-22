@@ -19,7 +19,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::assets::RgbaImage;
-use crate::emote::EmoteRenderPacket;
+use crate::emote::{EmoteRenderPacket, atlases};
 use crate::image_manager::{ImageHandle, ImageManager};
 use crate::layer::{RenderFrame, RenderSprite, SpriteBlend, WipeRenderPlan};
 use crate::render_plan::emote::{EmoteTexture, plan_emote_draws};
@@ -91,11 +91,10 @@ struct TargetGeom {
 }
 
 /// An E-mote object's render targets: `output` is the latest composition,
-/// `feedback` the one before (sprites may draw the previous frame).
+/// `previous` the one before, which a frame in flight may still show.
 struct EmoteTarget {
     output: Texture,
-    feedback: Texture,
-    feedback_valid: bool,
+    previous: Texture,
     resources: HashMap<u32, Texture>,
     version: u64,
     hit_version: Option<u64>,
@@ -1178,7 +1177,7 @@ impl Renderer {
 
     fn retire_emote(&mut self, target: EmoteTarget) {
         self.gpu.retire(target.output);
-        self.gpu.retire(target.feedback);
+        self.gpu.retire(target.previous);
         for (_, texture) in target.resources {
             self.gpu.retire(texture);
         }
@@ -1195,7 +1194,7 @@ impl Renderer {
             if let Some(old) = self.emotes.remove(&packet.render_id) {
                 self.retire_emote(old);
             }
-            let (Some(output), Some(feedback)) = (
+            let (Some(output), Some(previous)) = (
                 self.gpu.create_target(width, height),
                 self.gpu.create_target(width, height),
             ) else {
@@ -1203,7 +1202,7 @@ impl Renderer {
                 return;
             };
             let mut resources = HashMap::new();
-            for (&index, source) in packet.textures.iter() {
+            for (index, source) in (0..).zip(atlases(&packet.plan.model)) {
                 if let Some(texture) =
                     self.gpu
                         .create_texture(source.width, source.height, &source.rgba, (0, 0))
@@ -1215,8 +1214,7 @@ impl Renderer {
                 packet.render_id,
                 EmoteTarget {
                     output,
-                    feedback,
-                    feedback_valid: false,
+                    previous,
                     resources,
                     version: u64::MAX,
                     hit_version: None,
@@ -1229,9 +1227,7 @@ impl Renderer {
         let frame = self.gpu.frame;
         target.output.last_frame = frame;
         if target.version != packet.version {
-            // The previous composition becomes the feedback texture.
-            std::mem::swap(&mut target.output, &mut target.feedback);
-            target.feedback_valid = target.version != u64::MAX;
+            std::mem::swap(&mut target.output, &mut target.previous);
             target.version = packet.version;
             self.draw_emote(packet);
         }
@@ -1259,7 +1255,7 @@ impl Renderer {
 
     /// Composes `packet` into its target (`EmoteCompositor::prepare`).
     fn draw_emote(&mut self, packet: &EmoteRenderPacket) {
-        let draws = plan_emote_draws(packet);
+        let draws = plan_emote_draws(&packet.plan);
         let Some(target) = self.emotes.get(&packet.render_id) else {
             return;
         };
@@ -1269,13 +1265,8 @@ impl Renderer {
             w: target.output.width as f32,
             h: target.output.height as f32,
         };
-        let resolve = |target: &EmoteTarget, texture: EmoteTexture| -> Option<Bound> {
-            match texture {
-                EmoteTexture::Resource(index) => target.resources.get(&index).map(Texture::point),
-                EmoteTexture::Feedback => {
-                    target.feedback_valid.then(|| target.feedback.point())
-                }
-            }
+        let resolve = |target: &EmoteTarget, EmoteTexture(index): EmoteTexture| {
+            target.resources.get(&index).map(Texture::point)
         };
         self.gpu.begin_scene(Some(&target.output));
         self.solid(viewport, [0.0; 4], Blend::Replace, Stencil::Off);

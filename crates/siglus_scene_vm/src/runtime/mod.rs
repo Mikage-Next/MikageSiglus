@@ -12301,7 +12301,7 @@ fn sync_emote_object_recursive(
                 .layer_mut(layer_id)
                 .and_then(|layer| layer.sprite_mut(sprite_id))
         {
-            sprite.emote_render = obj.emote.runtime.as_ref().map(|runtime| {
+            sprite.emote_render = obj.emote.runtime.as_mut().and_then(|runtime| {
                 runtime.packet(
                     obj.emote.width,
                     obj.emote.height,

@@ -3,7 +3,7 @@
 Automated crates.io publishing script for the siglus_rs monorepo.
 
 Features:
-- Skips vendor crates (e.g. eluna_rs) and private crates (publish = false).
+- Skips private crates (publish = false).
 - Calculates the correct topological publish order (DAG).
 - Dynamically patches Cargo.toml in memory / on disk:
   * Injects `version = "..."` into all workspace path dependencies.
@@ -103,9 +103,7 @@ class MonorepoPublisher:
             for dep_name, spec in all_deps.items():
                 if isinstance(spec, dict) and "path" in spec:
                     target_pkg = spec.get("package", dep_name)
-                    # Skip external/vendor packages like eluna_rs
-                    if target_pkg not in ("eluna", "eluna_rs"):
-                        internal_deps.add(target_pkg)
+                    internal_deps.add(target_pkg)
 
             self.packages[name] = {
                 "name": name,
@@ -121,7 +119,7 @@ class MonorepoPublisher:
         """Calculates topological sorting for publishable packages."""
         publishable = {
             name: info for name, info in self.packages.items()
-            if info["publish"] is not False and name not in ("eluna", "eluna_rs")
+            if info["publish"] is not False
         }
 
         if target_crates:

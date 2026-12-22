@@ -295,3 +295,5 @@ This project belongs to `CrySirror` [project](https://github.com/xmoezzz/CrySirr
 
 ## License
 This project is licensed under the MPL-2.0 License. See [LICENSE](./LICENSE-MPL-2.0) for details.
+
+Emote models are played with [MikageMotion](https://github.com/Mikage-Next/MikageMotion) (GPL-3.0-or-later), so builds of this fork are distributed under GPL-3.0-or-later.

@@ -3,8 +3,7 @@
 //! The original engine resolves Emote models through `tnm_find_psb`, which only
 //! searches the `dat` directory of Select.ini append entries.  Keep key discovery
 //! within that same resource scope: never recursively scan the loose game tree,
-//! and never start a DWORD bruteforce from `OBJECT.CREATE_EMOTE` in the live frame
-//! loop.
+//! and never search for a key from `OBJECT.CREATE_EMOTE` in the live frame loop.
 
 #[cfg(any(feature="nfs",feature="smb"))]
 use game_network::fs::{self,File};
@@ -13,10 +12,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use eluna::{
-    PsbBruteforceOptions, PsbDecryptionKey, PsbError, PsbFile, PsbHeader, PsbNormalizeOptions,
-    bruteforce_emote_key, normalize_psb_input,
-};
+use mikage_motion::{ParseOptions, find_key, is_encrypted, parse_document};
 
 #[derive(Debug)]
 enum ProbeOutcome {
@@ -30,7 +26,7 @@ enum ProbeOutcome {
 /// Priority:
 /// 1. `key.toml: emote_key`, validated against an encrypted PSB when one exists;
 /// 2. fallback user-cache key from an earlier run where `key.toml` was not writable;
-/// 3. one Eluna DWORD bruteforce against the smallest encrypted `dat/*.psb` candidate.
+/// 3. the key recovered from the smallest encrypted `dat/*.psb` candidate.
 ///
 /// A newly discovered key is written back to `key.toml`.  Only if that write fails
 /// is the fallback user cache used.  Failures are logged and do not abort engine
@@ -120,7 +116,7 @@ pub fn preload_emote_key(project_dir: &Path) -> Option<u32> {
                 );
             } else {
                 log::info!(
-                    "Emote key preload: encrypted Emote PSB detected at {}; starting one-time DWORD recovery before scene execution",
+                    "Emote key preload: encrypted Emote PSB detected at {}; starting one-time key recovery before scene execution",
                     path.display()
                 );
             }
@@ -137,46 +133,33 @@ enum CandidateEncryption {
 }
 
 /// Classify the common raw-PSB case with two tiny reads instead of loading the
-/// whole file.  This mirrors Eluna's current `apply_psb_decryption` boundary:
-/// an explicit encryption flag requires a key, and legacy body-only variants
-/// are treated as encrypted when the root byte is not an OBJECT tag. Wrapped
-/// MDF/LZ4 inputs fall back to Eluna's normalizer because the inner PSB header
-/// is not directly seekable.
+/// whole file. v2 files have no encryption flag: their root is only readable
+/// as an object while they are plain. MDF wrappers need the whole file.
 fn classify_candidate_file(path: &Path) -> std::io::Result<CandidateEncryption> {
-    const HEADER_PROBE_LEN: usize = 0x2c;
     const PSB_OBJECT_ROOT_TAG: u8 = 0x21;
 
     let mut file = File::open(path)?;
-    let mut header_bytes = [0u8; HEADER_PROBE_LEN];
-    let read = file.read(&mut header_bytes)?;
-    let header_bytes = &header_bytes[..read];
-
-    // Raw PSB signature. MDF/LZ4 and unrelated data are delegated to Eluna so
-    // this host layer never duplicates wrapper decoding.
-    if header_bytes.len() < 4 || &header_bytes[..4] != b"PSB\0" {
+    let mut header = [0u8; 0x28];
+    let read = file.read(&mut header)?;
+    if read < header.len() || &header[..4] != b"PSB\0" {
         return Ok(CandidateEncryption::FullProbe);
     }
-
-    let header = match PsbHeader::read(header_bytes) {
-        Ok(header) => header,
-        Err(_) => return Ok(CandidateEncryption::FullProbe),
-    };
-    if header.has_encryption_flag() {
-        return Ok(CandidateEncryption::NeedsKey);
-    }
-
-    let file_len = file.metadata()?.len();
-    let root_offset = u64::from(header.root_offset);
-    if root_offset >= file_len {
-        return Ok(CandidateEncryption::FullProbe);
-    }
-    file.seek(SeekFrom::Start(root_offset))?;
-    let mut root = [0u8; 1];
-    file.read_exact(&mut root)?;
-    Ok(if root[0] == PSB_OBJECT_ROOT_TAG {
-        CandidateEncryption::Plain
+    let encrypted = if header[4] == 2 {
+        let root = u32::from_le_bytes([header[0x24], header[0x25], header[0x26], header[0x27]]);
+        if u64::from(root) >= file.metadata()?.len() {
+            return Ok(CandidateEncryption::FullProbe);
+        }
+        file.seek(SeekFrom::Start(u64::from(root)))?;
+        let mut tag = [0u8; 1];
+        file.read_exact(&mut tag)?;
+        tag[0] != PSB_OBJECT_ROOT_TAG
     } else {
+        header[6] & 3 != 0
+    };
+    Ok(if encrypted {
         CandidateEncryption::NeedsKey
+    } else {
+        CandidateEncryption::Plain
     })
 }
 
@@ -214,21 +197,9 @@ fn probe_candidates(
             }
         };
 
-        if classification == CandidateEncryption::FullProbe {
-            match normalize_psb_input(&data, &PsbNormalizeOptions::default()) {
-                Ok(_) => continue,
-                Err(PsbError::EncryptedPsbRequiresKey) => {}
-                Err(err) => {
-                    // `dat` can contain PSBs unrelated to Emote. Do not interpret
-                    // an arbitrary parse failure as encryption/bruteforce input.
-                    log::debug!(
-                        "Emote key preload: skipping non-probe PSB {}: {}",
-                        path.display(),
-                        err
-                    );
-                    continue;
-                }
-            }
+        // `dat` can contain files unrelated to Emote.
+        if classification == CandidateEncryption::FullProbe && !is_encrypted(&data) {
+            continue;
         }
 
         if first_encrypted.is_none() {
@@ -257,11 +228,12 @@ fn probe_candidates(
 }
 
 fn validate_key_bytes(data: &[u8], key: u32) -> bool {
-    let options = PsbNormalizeOptions {
-        decrypt_key: Some(PsbDecryptionKey::emote_key(key)),
-        ..PsbNormalizeOptions::default()
+    let mut options = ParseOptions {
+        key: Some(key),
+        accept_mdf: true,
+        ..ParseOptions::default()
     };
-    PsbFile::parse_normalized(data, &options).is_ok()
+    parse_document(data, &mut options).is_ok()
 }
 
 fn recover_key_from_probe(
@@ -281,29 +253,15 @@ fn recover_key_from_probe(
         }
     };
 
-    let result = match bruteforce_emote_key(&data, PsbBruteforceOptions::default()) {
-        Ok(result) => result,
-        Err(err) => {
-            log::error!(
-                "Emote key preload: Eluna DWORD recovery failed for {}: {}",
-                probe_path.display(),
-                err
-            );
-            return None;
-        }
-    };
-    let Some(result) = result else {
+    let Some(key) = find_key(&data) else {
         log::error!(
-            "Emote key preload: {} was classified as encrypted but Eluna found no DWORD key",
+            "Emote key preload: no key found for encrypted {}",
             probe_path.display()
         );
         return None;
     };
-
-    let key = result.key;
     if !validate_key_bytes(&data, key) {
-        // Eluna's bruteforce already performs a full PSB parse confirmation. Keep
-        // this host-side check as a hard boundary before persisting the key.
+        // Parse the whole file before the key is persisted.
         log::error!(
             "Emote key preload: recovered key 0x{key:08X} failed host validation for {}",
             probe_path.display()
@@ -312,9 +270,8 @@ fn recover_key_from_probe(
     }
 
     log::info!(
-        "Emote key preload: recovered emote_key=0x{key:08X} from {} after testing {} candidates",
-        probe_path.display(),
-        result.tested_keys
+        "Emote key preload: recovered emote_key=0x{key:08X} from {}",
+        probe_path.display()
     );
     persist_recovered_key(project_dir, key, cache_path);
     Some(key)

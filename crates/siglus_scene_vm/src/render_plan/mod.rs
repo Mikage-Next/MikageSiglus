@@ -5,6 +5,7 @@
 //! backend only uploads textures, binds programs and runs the passes, so
 //! every backend draws the same effects the same way.
 
+#[cfg(any(target_os = "horizon", target_os = "vita", test))]
 pub(crate) mod emote;
 
 use std::collections::HashMap;
