@@ -25,7 +25,7 @@ use crate::runtime::globals::{
 };
 use crate::runtime::input::{VmKey, VmMouseButton};
 use crate::runtime::wait::VmWait;
-use crate::runtime::{CommandContext, FrameCaptureBackendRef, ProcKind, native_ui};
+use crate::runtime::{BacklogWipe, CommandContext, FrameCaptureBackendRef, ProcKind, native_ui};
 use crate::scene_stream::SceneStream;
 use crate::vm::{SceneVm, VmConfig};
 
@@ -90,6 +90,8 @@ enum ProcType {
     StartWarning,
     SyscomWarning,
     MsgBack,
+    BacklogLoad([u16; 7]),
+    BacklogWipe(BacklogWipe),
     ReturnToMenu,
     GameEndWipe,
     Disp,
@@ -414,6 +416,33 @@ impl SiglusHost {
             .unwrap_or(false)
     }
 
+    fn proc_top_needs_poll(top: Option<ProcType>, modal_open: bool, msg_back_open: bool) -> bool {
+        match top {
+            Some(
+                ProcType::GameEndWipe
+                | ProcType::BacklogLoad(_)
+                | ProcType::BacklogWipe(_)
+                | ProcType::TimeWait
+                | ProcType::StartWarning
+                | ProcType::Disp
+                | ProcType::ReturnToMenu
+                | ProcType::EndGame
+                | ProcType::GameTimerStart,
+            ) => true,
+            Some(ProcType::SyscomWarning) => !modal_open,
+            Some(ProcType::MsgBack) => !msg_back_open,
+            Some(ProcType::Script) | None => false,
+        }
+    }
+
+    fn proc_needs_poll(&self) -> bool {
+        Self::proc_top_needs_poll(
+            self.flow.top().map(|frame| frame.ty),
+            self.vm.ctx.globals.system.messagebox_modal.is_some(),
+            self.vm.ctx.globals.syscom.msg_back_open,
+        )
+    }
+
     /// Step one frame and present when needed. Returns true if the engine requested exit.
     pub fn step(&mut self, dt_ms: u32) -> Result<bool> {
         let _ = dt_ms;
@@ -424,7 +453,10 @@ impl SiglusHost {
         if self.native_messagebox_pending() {
             return Ok(false);
         }
-        if self.script_needs_pump || self.vm.ctx.wait.needs_runtime_poll() {
+        if self.script_needs_pump
+            || self.vm.ctx.wait.needs_runtime_poll()
+            || self.proc_needs_poll()
+        {
             #[cfg(target_os = "vita")]
             let start = Instant::now();
             self.pump_vm()?;
@@ -904,7 +936,12 @@ impl SiglusHost {
 
         self.vm.ctx.globals.syscom.menu_open = false;
         self.vm.ctx.globals.syscom.menu_kind = None;
-        if proc.kind != SyscomPendingProcKind::MsgBack {
+        if !matches!(
+            proc.kind,
+            SyscomPendingProcKind::MsgBack
+                | SyscomPendingProcKind::BacklogLoad
+                | SyscomPendingProcKind::BacklogLoadCall
+        ) {
             self.vm.ctx.globals.syscom.msg_back_open = false;
         }
 
@@ -1006,19 +1043,38 @@ impl SiglusHost {
                 }
                 Ok(true)
             }
-            SyscomPendingProcKind::BacklogLoad => {
-                if self.vm.restore_last_sel_point() {
-                    self.flow.stack.clear();
-                    self.flow.push(ProcType::GameTimerStart, 0);
-                    self.flow.push(ProcType::Script, 0);
-                    Ok(true)
-                } else {
-                    self.vm.ctx.unknown.record_note(&format!(
-                        "SYSCOM.MSG_BACK_LOAD requested but backlog save {} is not materialized without SAVE/LOAD support",
-                        proc.save_id
-                    ));
-                    Ok(false)
+            SyscomPendingProcKind::BacklogLoadCall => {
+                let Some(tid) = proc.save_tid else {
+                    self.vm.ctx.unknown.record_note(
+                        "MSGBK.LOAD_CALL did not carry the original seven-WORD backlog target",
+                    );
+                    return Ok(false);
+                };
+                match self.vm.start_msg_back_load_call(tid) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        self.vm.ctx.unknown.record_note(&format!(
+                            "MSGBK.LOAD_CALL did not resolve a callable user command for target {:?}",
+                            tid
+                        ));
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        self.vm.ctx.unknown.record_note(&format!(
+                            "MSGBK.LOAD_CALL target {:?} could not be entered: {error:#}",
+                            tid
+                        ));
+                        Ok(false)
+                    }
                 }
+            }
+            SyscomPendingProcKind::BacklogLoad => {
+                if proc.warning {
+                    self.begin_syscom_warning(proc);
+                } else {
+                    self.queue_backlog_load(proc);
+                }
+                Ok(true)
             }
             SyscomPendingProcKind::MsgBack => {
                 if self.vm.ctx.globals.syscom.msg_back_open {
@@ -1185,6 +1241,9 @@ impl SiglusHost {
                 "#WARNINGINFO.LOAD_WARNING_STR",
                 "WARNINGINFO.LOAD_WARNING_STR",
             ],
+            SyscomPendingProcKind::BacklogLoad => {
+                &["#LOADINFO.MSGBK_WARNING_STR", "LOADINFO.MSGBK_WARNING_STR"]
+            }
             _ => &[
                 "#WARNINGINFO.RETURNMENU_WARNING_STR",
                 "WARNINGINFO.RETURNMENU_WARNING_STR",
@@ -1200,6 +1259,7 @@ impl SiglusHost {
             SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad => {
                 "セーブデータをロードしてもよろしいですか？"
             }
+            SyscomPendingProcKind::BacklogLoad => "ロードしてもよろしいですか？",
             _ => "タイトルに戻ってもよろしいですか？",
         };
         let cfg = self.vm.ctx.tables.gameexe.as_ref();
@@ -1243,6 +1303,18 @@ impl SiglusHost {
             }
         }
         (0, 1000)
+    }
+
+    fn queue_backlog_load(&mut self, proc: SyscomPendingProc) {
+        let vm = &mut self.vm;
+        let Some(tid) = vm.ctx.accept_backlog_load(&proc) else {
+            return;
+        };
+        self.flow.push(ProcType::BacklogLoad(tid), 0);
+        if proc.fade_out {
+            self.flow.push(ProcType::BacklogWipe(BacklogWipe::Out), 0);
+            self.flow.push(ProcType::Disp, 0);
+        }
     }
 
     fn queue_end_game_proc(&mut self, proc: SyscomPendingProc) {
@@ -1518,6 +1590,7 @@ impl SiglusHost {
                             if let Some(wait) = self.flow.top_mut() {
                                 wait.deadline_frame = Some(cur.saturating_add(60));
                             }
+                            self.script_resume_after_redraw = true;
                         }
                         _ => {
                             self.flow.pop();
@@ -1581,6 +1654,7 @@ impl SiglusHost {
                                         proc.save_id.max(0) as usize,
                                     );
                                 }
+                                SyscomPendingProcKind::BacklogLoad => self.queue_backlog_load(proc),
                                 _ => {}
                             }
                         }
@@ -1612,6 +1686,30 @@ impl SiglusHost {
                     self.script_resume_after_redraw = true;
                     break;
                 }
+                ProcType::BacklogWipe(direction) => {
+                    let vm = &mut self.vm;
+                    if vm.ctx.poll_backlog_wipe(direction) {
+                        self.flow.pop();
+                        continue;
+                    }
+                    self.script_resume_after_redraw = true;
+                    break;
+                }
+                ProcType::BacklogLoad(tid) => {
+                    self.flow.pop();
+                    let vm = &mut self.vm;
+                    if !vm.restore_backlog_snapshot(tid)? {
+                        continue;
+                    }
+                    let _ = vm.take_runtime_load_completed();
+                    self.finish_runtime_load();
+                    // tnm_backlog_load_proc runs one frame before fading in.
+                    self.flow.push(ProcType::BacklogWipe(BacklogWipe::In), 0);
+                    self.script_needs_pump = false;
+                    self.script_resume_after_redraw = true;
+                    self.suppress_render_once = true;
+                    break;
+                }
                 ProcType::GameEndWipe => {
                     let mut start = false;
                     if let Some(top) = self.flow.top_mut()
@@ -1622,12 +1720,14 @@ impl SiglusHost {
                     }
                     if start {
                         self.start_game_end_wipe();
+                        self.script_resume_after_redraw = true;
                         break;
                     }
                     if self.vm.ctx.globals.wipe_done() {
                         self.flow.pop();
                         continue;
                     }
+                    self.script_resume_after_redraw = true;
                     break;
                 }
                 ProcType::ReturnToMenu => {
@@ -1656,6 +1756,7 @@ impl SiglusHost {
                         self.flow.pop();
                         continue;
                     }
+                    self.script_resume_after_redraw = true;
                     break;
                 }
             }
@@ -1918,4 +2019,59 @@ pub fn parse_bool_exit(result: Result<bool>, context: &str) -> i32 {
 
 pub fn default_frame_interval_ms(dt_ms: u32) -> u32 {
     if dt_ms == 0 { FRAME_INTERVAL_MS } else { dt_ms }
+}
+
+#[cfg(test)]
+mod proc_poll_tests {
+    use super::*;
+
+    #[test]
+    fn host_proc_stack_polls_game_end_wipe_and_time_wait_without_input() {
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::GameEndWipe),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::TimeWait),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::ReturnToMenu),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::EndGame),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::SyscomWarning),
+            true,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::SyscomWarning),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::MsgBack),
+            false,
+            true
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::MsgBack),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::Script),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(None, false, false));
+    }
 }

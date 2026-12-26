@@ -106,7 +106,7 @@ impl<'a> SceneVm<'a> {
         obj.rect_param.top = rd.i32()? as i64;
         obj.rect_param.right = rd.i32()? as i64;
         obj.rect_param.bottom = rd.i32()? as i64;
-        obj.rect_param.color_argb = rd.i32()? as i64;
+        obj.rect_param.color_argb = rd.i32()? as u32;
         obj.string_param.moji_size = rd.i32()? as i64;
         obj.string_param.moji_space_x = rd.i32()? as i64;
         obj.string_param.moji_space_y = rd.i32()? as i64;
@@ -473,9 +473,10 @@ impl<'a> SceneVm<'a> {
                 choices,
                 disp_item_count,
                 cursor: 0,
+                pressed_index: None,
                 cancel_enable,
                 close_mwnd: false,
-                result: 0,
+                result: runtime::globals::TNM_GROUP_NOT_DECIDED,
             });
         }
         Ok(())

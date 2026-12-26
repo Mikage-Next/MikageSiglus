@@ -429,6 +429,9 @@ pub enum SyscomPendingProcKind {
     Load,
     QuickSave,
     QuickLoad,
+    /// Enter the game's configured `MSGBK.LOAD_CALL` user command so the
+    /// script can draw its own confirmation dialog.
+    BacklogLoadCall,
     BacklogLoad,
     MsgBack,
     OpenSyscomMenu,
@@ -447,6 +450,10 @@ pub struct SyscomPendingProc {
     pub fade_out: bool,
     pub leave_msgbk: bool,
     pub save_id: i64,
+    /// Exact seven-WORD `S_tid` used by `BacklogLoad`. Numeric save slots keep
+    /// using `save_id`; the timestamp-shaped backlog identifier cannot fit in
+    /// a 64-bit slot number without losing its original value.
+    pub save_tid: Option<[u16; 7]>,
 }
 
 /// Cross-platform replacement for the native Syscom dialogs used by the
@@ -672,6 +679,7 @@ pub struct SyscomRuntimeState {
     pub msg_back_slider_dragging: bool,
     pub msg_back_slider_drag_start_mouse: i32,
     pub msg_back_slider_drag_start_pos: i32,
+    pub msg_back_press_pos: Option<(i32, i32)>,
     pub msg_back_content_dragging: bool,
     pub msg_back_content_drag_start_mouse: i32,
     pub msg_back_content_drag_start_scroll_pos: i32,
@@ -699,8 +707,7 @@ pub struct SyscomRuntimeState {
     pub sel_save_ids: Vec<[u16; 7]>,
     pub end_save_exists: bool,
     pub last_menu_call: i32,
-    pub system_extra_int_value: i64,
-    pub system_extra_str_value: String,
+    pub last_selection_message: String,
     pub config_int: HashMap<i32, i64>,
     /// Host window requests; transient and separate from original config bytes.
     pub window_config_dirty: u8,
@@ -711,9 +718,29 @@ pub struct SyscomRuntimeState {
     pub capture_size: Option<(u32, u32)>,
     pub return_scene_once: Option<(String, i64)>,
     pub pending_proc: Option<SyscomPendingProc>,
-    pub msg_back_load_tid: i64,
+    /// Original seven-WORD `S_tid` selected by a message-back load button.
+    /// The actual snapshot lives in `CommandContext::backlog_saves`.
+    pub msg_back_load_tid: [u16; 7],
+    /// The original MSGBK proc stays below the game's LOAD_CALL dialog.
+    pub(crate) msg_back_resume_depth: Option<usize>,
     pub fallback_dialog: Option<SyscomFallbackDialogState>,
     pub fallback_origin: Option<SyscomFallbackDialogKind>,
+}
+
+impl SyscomRuntimeState {
+    pub fn auto_mode_moji_wait(&self) -> i64 {
+        self.config_int
+            .get(&super::forms::codes::syscom_op::GET_AUTO_MODE_MOJI_WAIT)
+            .copied()
+            .unwrap_or(self.original_config.auto_mode_moji_wait)
+    }
+
+    pub fn auto_mode_min_wait(&self) -> i64 {
+        self.config_int
+            .get(&super::forms::codes::syscom_op::GET_AUTO_MODE_MIN_WAIT)
+            .copied()
+            .unwrap_or(self.original_config.auto_mode_min_wait)
+    }
 }
 
 impl Default for SyscomRuntimeState {
@@ -789,6 +816,7 @@ impl Default for SyscomRuntimeState {
             msg_back_slider_dragging: false,
             msg_back_slider_drag_start_mouse: 0,
             msg_back_slider_drag_start_pos: 0,
+            msg_back_press_pos: None,
             msg_back_content_dragging: false,
             msg_back_content_drag_start_mouse: 0,
             msg_back_content_drag_start_scroll_pos: 0,
@@ -851,8 +879,7 @@ impl Default for SyscomRuntimeState {
             sel_save_ids: Vec::new(),
             end_save_exists: false,
             last_menu_call: 0,
-            system_extra_int_value: 0,
-            system_extra_str_value: String::new(),
+            last_selection_message: String::new(),
             config_int: HashMap::default(),
             window_config_dirty: 0,
             config_str: HashMap::default(),
@@ -862,7 +889,8 @@ impl Default for SyscomRuntimeState {
             capture_size: None,
             return_scene_once: None,
             pending_proc: None,
-            msg_back_load_tid: 0,
+            msg_back_load_tid: [0; 7],
+            msg_back_resume_depth: None,
             fallback_dialog: None,
             fallback_origin: None,
         }
@@ -3685,6 +3713,10 @@ impl ObjectButtonState {
         Some(self.group_no as usize)
     }
 
+    pub fn is_selected(&self) -> bool {
+        self.enabled && self.state == 3
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.enabled && self.state == 4
     }
@@ -4680,7 +4712,7 @@ pub struct ObjectRectParam {
     pub right: i64,
     pub bottom: i64,
     /// Packed C++ `C_argb` value: 0xAARRGGBB.
-    pub color_argb: i64,
+    pub color_argb: u32,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -6226,7 +6258,7 @@ pub struct MwndMessagePageState {
     pub msgbtn: Option<(i64, i64, i64, i64)>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MwndSelectionChoice {
     pub text: String,
     pub kind: i64,
@@ -6238,6 +6270,19 @@ pub struct MwndSelectionChoice {
     pub glyphs: Vec<MwndGlyphState>,
 }
 
+impl Default for MwndSelectionChoice {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            kind: 1,
+            color: -1,
+            pos: (0, 0),
+            size: (0, 0),
+            glyphs: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MwndSelectionState {
     pub choices: Vec<MwndSelectionChoice>,
@@ -6246,7 +6291,9 @@ pub struct MwndSelectionState {
     pub cursor: usize,
     pub cancel_enable: bool,
     pub close_mwnd: bool,
-    /// Conservative runtime result: selected entry index (1-based), 0 for none, -1 for cancel.
+    /// Pointer capture is transient and is not part of the native save stream.
+    pub pressed_index: Option<usize>,
+    /// Original list index, TNM_GROUP_NOT_DECIDED or TNM_GROUP_CANCELED.
     pub result: i64,
 }
 
@@ -6403,6 +6450,7 @@ pub struct MwndState {
     pub auto_mode_end_moji_cnt: i64,
     pub target_msg_no: i64,
     pub koe_play_flag: bool,
+    pub koe_no_auto_mode_flag: bool,
     pub open_anime_start_time: i64,
     pub close_anime_start_time: i64,
 
@@ -7115,7 +7163,8 @@ pub struct MsgBackEntry {
     pub debug_msg: String,
     pub scn_no: i64,
     pub line_no: i64,
-    pub save_id: i64,
+    /// Original save ID stored in the backlog record (`S_tid`).
+    pub save_id: [u16; 7],
     pub save_id_check_flag: bool,
 }
 

@@ -1,7 +1,9 @@
 pub mod g00;
 pub mod uci;
 
+#[cfg(feature = "runtime")]
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "runtime")]
 use std::path::Path;
 
 /// A decoded RGBA image.
@@ -18,6 +20,7 @@ pub struct RgbaImage {
     pub rgba: Vec<u8>,
 }
 
+#[cfg(feature = "runtime")]
 /// Load an image from disk.
 ///
 /// Supported:
